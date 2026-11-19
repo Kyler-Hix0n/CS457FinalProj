@@ -1,8 +1,22 @@
+"""
+Authoritative two-player five-card draw poker server.
+
+Usage:
+    python3 server.py -p <port>
+
+Listens on 0.0.0.0 so clients on any interface can connect.
+Each accepted client gets its own worker thread; all shared
+game state is guarded by a single lock (see
+docs/concurrency_design.md).
+"""
+
+import argparse
 import socket
 import threading
 import time
 
 from protocol import (
+    port_number,
     create_message,
     send_message,
     receive_messages,
@@ -18,8 +32,8 @@ from game import (
 )
 
 
+# Bind to every interface; the port comes from -p.
 HOST = "0.0.0.0"
-PORT = 5050
 
 # Bounds how long a sendall() can block while game_lock is held.
 # A recv() that hits this timeout is just an idle wake-up.
@@ -83,6 +97,18 @@ game = PokerGame(
 state_seq = 0
 
 game_lock = threading.Lock()
+
+# Worker threads log concurrently; this keeps each console
+# line whole instead of interleaving characters.
+print_lock = threading.Lock()
+
+
+def log(*args):
+    """Thread-safe print for server console messages."""
+
+    with print_lock:
+        print(*args, flush=True)
+
 
 game_over_event = threading.Event()
 
@@ -544,7 +570,7 @@ def _disconnect_locked(player_id, sock, forfeit=False):
     if players.get(player_id) is not sock:
         return
 
-    print(
+    log(
         player_id,
         "disconnected"
     )
@@ -621,7 +647,7 @@ def expire_reconnects():
 
             del reconnect_deadlines[player_id]
 
-            print(
+            log(
                 player_id,
                 "did not reconnect in time"
             )
@@ -692,7 +718,7 @@ def process_message(player_id, sock, message):
 
 def handle_client(sock, address):
 
-    print(
+    log(
         "Connection from",
         address
     )
@@ -765,7 +791,7 @@ def handle_client(sock, address):
 
         # Reset, abort, broken pipe, timeout, or the socket
         # was closed by another thread during cleanup.
-        print(
+        log(
             "Connection error for",
             player_id or address,
             ":",
@@ -918,7 +944,7 @@ def _join_locked(sock, address, name):
         players[player_id] = sock
         identities[player_id] = identity
 
-        print(
+        log(
             player_id,
             "is",
             name,
@@ -987,7 +1013,7 @@ def _resume_locked(player_id, sock):
 
     players[player_id] = sock
 
-    print(
+    log(
         player_id,
         "reconnected"
     )
@@ -1060,9 +1086,38 @@ def shutdown():
 
     server_socket.close()
 
-    print(
+    log(
         "Server shut down."
     )
+
+
+# --------------------------------------------------
+# COMMAND LINE
+# --------------------------------------------------
+
+def parse_args():
+    """
+    Parse -p (required). argparse supplies -h and prints the
+    usage line on a missing or invalid argument.
+    """
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Two-player five-card draw poker server. "
+            f"Listens on {HOST} at the given TCP port."
+        ),
+        epilog="example: python3 server.py -p 5050"
+    )
+
+    parser.add_argument(
+        "-p",
+        "--port",
+        type=port_number,
+        required=True,
+        help="TCP port to listen on (1024-65535)"
+    )
+
+    return parser.parse_args()
 
 
 # --------------------------------------------------
@@ -1071,9 +1126,25 @@ def shutdown():
 
 def main():
 
-    server_socket.bind(
-        (HOST, PORT)
-    )
+    args = parse_args()
+    port = args.port
+
+    try:
+        server_socket.bind(
+            (HOST, port)
+        )
+
+    except OSError as error:
+
+        log(
+            f"[ERROR] Cannot listen on port {port}: {error}"
+        )
+
+        log(
+            "Is another server already running on that port?"
+        )
+
+        raise SystemExit(1)
 
     server_socket.listen(2)
 
@@ -1082,8 +1153,8 @@ def main():
         ACCEPT_TIMEOUT
     )
 
-    print(
-        f"Poker server listening on port {PORT}"
+    log(
+        f"Poker server listening on {HOST}:{port}"
     )
 
     try:
@@ -1136,7 +1207,7 @@ def main():
 
     except KeyboardInterrupt:
 
-        print(
+        log(
             "\nServer interrupted."
         )
 

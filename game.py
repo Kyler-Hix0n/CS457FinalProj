@@ -202,7 +202,7 @@ def hand_name(score):
     """
 
     names = {
-        #temp add royal flush later -- 10: "Royal Flush",
+        # TODO: add Royal Flush (10) as its own category.
         9: "Straight Flush",
         8: "Four of a Kind",
         7: "Full House",

@@ -1,5 +1,20 @@
+"""
+Shared wire-protocol helpers for the poker client and server.
+
+Framing: every message is one UTF-8 JSON object followed by a
+single LF byte ("\n"). The receiver buffers raw bytes and only
+decodes a message once its terminating newline has arrived, so
+messages split across, or packed into, TCP chunks are handled.
+"""
+
+import argparse
 import json
 import time
+
+
+# Ports below 1024 need root; 65535 is the TCP maximum.
+MIN_PORT = 1024
+MAX_PORT = 65535
 
 
 VALID_CLIENT_MESSAGES = {
@@ -21,7 +36,34 @@ VALID_ACTIONS = {
 }
 
 
+def port_number(text):
+    """
+    argparse type for -p: accept an integer from MIN_PORT
+    through MAX_PORT, otherwise report a readable usage error.
+    """
+
+    try:
+        port = int(text)
+
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"port must be a number, got '{text}'"
+        )
+
+    if port < MIN_PORT or port > MAX_PORT:
+        raise argparse.ArgumentTypeError(
+            f"port must be between {MIN_PORT} and {MAX_PORT}, "
+            f"got {port}"
+        )
+
+    return port
+
+
 def create_message(msg_type, player_id, payload=None):
+    """
+    Build a message dictionary with the common envelope fields.
+    """
+
     if payload is None:
         payload = {}
 

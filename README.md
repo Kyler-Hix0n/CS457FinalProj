@@ -12,7 +12,7 @@ A terminal poker game for two players. One Python TCP server runs the game and d
 
 | File | Purpose |
 |---|---|
-| `server.py` | Authoritative game server. Accepts 2 players on port 5050. |
+| `server.py` | Authoritative game server. Accepts 2 players on the port given with `-p`. |
 | `client.py` | Terminal client, one per player |
 | `game.py` | Deck, hand evaluation, betting/draw phases, scoring |
 | `protocol.py` | LF-terminated JSON message framing and validation |
@@ -25,15 +25,15 @@ Run each command from the project folder (the one that contains `server.py`).
 **1. Start the server** in terminal 1:
 
 ```bash
-python3 server.py
+python3 server.py -p 5050
 ```
 
-You should see `Poker server listening on port 5050`.
+You should see `Poker server listening on 0.0.0.0:5050`.
 
 **2. Start player 1** in terminal 2:
 
 ```bash
-python3 client.py
+python3 client.py -i localhost -p 5050
 ```
 
 Enter a name when prompted. The client prints `Players connected: 1/2` and `Waiting for opponent...`.
@@ -41,23 +41,33 @@ Enter a name when prompted. The client prints `Players connected: 1/2` and `Wait
 **3. Start player 2** in terminal 3:
 
 ```bash
-python3 client.py
+python3 client.py -i localhost -p 5050
 ```
 
 Enter a name. The game starts right away: both clients show `GAME START`, their own five cards, and the game state.
 
 ## Running across machines (e.g. CML)
 
-1. Start the server on the host machine with `python3 server.py`. It listens on all interfaces (`0.0.0.0`), port `5050`.
-2. On each client machine, edit the connection settings near the top of `client.py`:
-   ```python
-   # SERVER_HOST = "127.0.0.1"
-   SERVER_HOST = "192.168.20.100"   # the server machine's IP address
-   PORT = 5050
+1. Start the server on the host machine with `python3 server.py -p 5050`. It listens on all interfaces (`0.0.0.0`).
+2. On each client machine, pass the server's DNS hostname and the same port:
+   ```bash
+   python3 client.py -i server.hixon.edu -p 5050
    ```
-3. Run `python3 client.py` on each client machine.
+   The client resolves the hostname with `socket.gethostbyname()`; no IP address is hard-coded. An IP address also works for `-i`.
 
-Make sure TCP port 5050 is reachable on the server machine (firewall or lab ACLs). If you change `PORT`, change it in both `server.py` and `client.py`.
+Make sure the chosen TCP port is reachable on the server machine (firewall or lab ACLs).
+
+## Command-line options
+
+| Program | Option | Meaning |
+|---|---|---|
+| `server.py` | `-h` | Show help and exit |
+| `server.py` | `-p PORT` | **Required.** Port to listen on (1024-65535) |
+| `client.py` | `-h` | Show help and exit |
+| `client.py` | `-i HOSTNAME` | **Required.** Server DNS hostname or IP address |
+| `client.py` | `-p PORT` | **Required.** Server port (1024-65535) |
+
+A missing or invalid option prints the usage line and an error, then exits with status 2. If the hostname can't be resolved (a misspelled name, or the DNS server is unreachable), the client prints an `[ERROR]` message telling you to check the router DNS configuration and exits with status 1 instead of crashing.
 
 ## How to play
 
@@ -101,8 +111,9 @@ When the match ends, both clients show `GAME OVER` with the final score and clos
 
 | Problem | Fix |
 |---|---|
-| `Could not connect to server.` | Start the server first, and check `SERVER_HOST`/`PORT` in `client.py`. |
-| `OSError: [Errno 48] Address already in use` | A previous server is still running. Stop it with Ctrl+C, or find it with `lsof -i :5050` and kill it. |
+| `[ERROR] Could not connect to ...` | Start the server first, and check the `-i`/`-p` values match the server. |
+| `[ERROR] Unable to resolve DNS hostname` | Check the hostname spelling and the router's DNS setup (`ip dns server` / `ip host`). Try `-i localhost` for a local test. |
+| `[ERROR] Cannot listen on port ...` | A previous server is still running. Stop it with Ctrl+C, or find it with `lsof -i :<port>` and kill it. |
 | A third client gets `ERROR: GAME_FULL` | Expected: the server only takes 2 players. Restart the server for a new match. |
 | `ERROR: NAME_TAKEN` | The other player already uses that name. Pick a different one. |
 | `ERROR: RECONNECT_REJECTED` | A match is paused for a dropped player. Reconnect from that player's computer with their exact name. |

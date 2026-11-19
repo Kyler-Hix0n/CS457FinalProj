@@ -1,25 +1,26 @@
+"""
+Terminal client for two-player five-card draw poker.
+
+Usage:
+    python3 client.py -i <server_hostname> -p <port>
+
+The hostname is resolved through DNS at startup; no server IP
+address is hard-coded. One background thread reads server
+messages while the main thread waits for it to finish.
+"""
+
+import argparse
 import socket
+import sys
 import threading
 
 from protocol import (
+    port_number,
     create_message,
     send_message,
     receive_messages
 )
 
-
-# ---------------------------------------------------
-# CONNECTION SETTINGS
-# ----------------------------------------------------------
-
-# Local test
-SERVER_HOST = "127.0.0.1"
-
-#CML:
-# SERVER_HOST = "192.168.20.100"
-
-PORT = 5050
-#PORT = 5000 mac no like
 
 SPACER = "==================="
 
@@ -96,7 +97,7 @@ def send_action(action, **kwargs):
 
     payload.update(kwargs)
     message = create_message("ACTION", player_id, payload)
-    send_message(sock,message)
+    send_message(sock, message)
 
 
 # -------------------------------------------------------
@@ -179,7 +180,7 @@ def take_turn(state):
         state
     )
 
-    print("\nYour turn.")
+    print("\n>>> YOUR TURN <<<")
 
     print(
         "Your chips:",
@@ -343,7 +344,7 @@ def handle_message(message):
             print("GAME START")
 
         print(SPACER)
-        print("You are:",player_id)
+        print("You are:", player_id)
 
         print(
             "First player:",
@@ -456,7 +457,7 @@ def handle_message(message):
         else:
 
             print(
-                "Waiting for opponent..."
+                "\nWaiting for opponent to act..."
             )
 
     # ----------------------------
@@ -717,12 +718,91 @@ def receive_loop():
 
 
 # --------------------------------------------------
+# COMMAND LINE AND DNS
+# --------------------------------------------------
+
+def parse_args():
+    """
+    Parse -i and -p (both required). argparse supplies -h and
+    prints the usage line on a missing or invalid argument.
+    """
+
+    parser = argparse.ArgumentParser(
+        description="Five-card draw poker client.",
+        epilog=(
+            "examples:\n"
+            "  python3 client.py -i localhost -p 5050\n"
+            "  python3 client.py -i server.hixon.edu -p 5050"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+
+    parser.add_argument(
+        "-i",
+        "--hostname",
+        required=True,
+        help="server DNS hostname (or IP address)"
+    )
+
+    parser.add_argument(
+        "-p",
+        "--port",
+        type=port_number,
+        required=True,
+        help="server TCP port (1024-65535)"
+    )
+
+    return parser.parse_args()
+
+
+def resolve_server(hostname):
+    """
+    Resolve the server hostname to an IPv4 address via DNS.
+
+    Exits with status 1 and a readable message, never a
+    traceback, if the name does not resolve or the DNS server
+    cannot be reached.
+    """
+
+    try:
+        return socket.gethostbyname(hostname)
+
+    except socket.gaierror as error:
+
+        print(
+            f"[ERROR] Unable to resolve DNS hostname '{hostname}' "
+            f"({error.strerror})."
+        )
+
+    except UnicodeError:
+
+        # Raised for names that cannot be IDNA-encoded,
+        # e.g. a label longer than 63 characters.
+        print(
+            f"[ERROR] '{hostname}' is not a valid DNS hostname."
+        )
+
+    print(
+        "Please check your Cisco router DNS configuration "
+        "('ip dns server' / 'ip host') or verify domain spelling."
+    )
+
+    sys.exit(1)
+
+
+# --------------------------------------------------
 # MAIN CLIENT
 # --------------------------------------------------
 
 def main():
 
     global running
+
+    args = parse_args()
+
+    # Resolve before prompting so a bad hostname fails fast.
+    server_ip = resolve_server(args.hostname)
+    port = args.port
 
     print(
         "===================="
@@ -750,31 +830,33 @@ def main():
 
         sock.connect(
             (
-                SERVER_HOST,
-                PORT
+                server_ip,
+                port
             )
         )
 
     except ConnectionRefusedError:
 
         print(
-            "Could not connect to server."
+            f"[ERROR] Could not connect to {args.hostname} "
+            f"({server_ip}) on port {port}. "
+            "Is the server running?"
         )
 
-        return
+        sys.exit(1)
 
     except OSError as error:
 
         print(
-            "Connection error:",
+            "[ERROR] Connection error:",
             error
         )
 
-        return
+        sys.exit(1)
 
     print(
-        f"Connected to "
-        f"{SERVER_HOST}:{PORT}"
+        f"Connected to {args.hostname} "
+        f"({server_ip}:{port})"
     )
 
     # Send CONNECT.
