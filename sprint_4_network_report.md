@@ -342,17 +342,3 @@ Frame 3  192.168.10.1 -> 192.168.10.2   UDP 53 -> 37973
 3. R1's IOS DNS server (`ip dns server`) finds the static `ip host server.hixon.edu 192.168.20.100` entry. It sends a **DNS Standard Query Response** from UDP **source port 53**, with the **same transaction ID** and `RCODE = No error`, 9.5 ms later (frame 3).
 4. The Answers section contains a single A record, **`server.hixon.edu → 192.168.20.100`**, the game server's static address.
 5. The second nslookup run (frames 7 and 8, ID `0x5c7d`) gives the same result. The capture shows no retransmissions or unanswered queries.
-
-## 7. Results summary
-
-| Requirement | Evidence | Status |
-|---|---|---|
-| One router with three routed subnets; Gi0/1, Gi0/2 and Gi0/3 have the correct IPs and are up/up | §2, §4.1, §4.2 | ✅ |
-| Server has static IP 192.168.20.100/24 with default via 192.168.20.1 | §3 | ✅ |
-| Separate DHCP pools `CLIENT1_POOL` and `CLIENT2_POOL`, `.1` gateways excluded, default-router and dns-server options set | §2, §4.3, §5.1, §5.2 | ✅ |
-| `show ip dhcp binding` shows leases for both clients (192.168.10.2, 192.168.11.2) | §4.3 | ✅ |
-| `ip dns server` and `ip host server.hixon.edu 192.168.20.100` configured on R1 | §2, §4.4 | ✅ |
-| `server.hixon.edu` resolves to 192.168.20.100 on **both** clients | §5.1, §5.2 | ✅ |
-| Zero-loss ping from **both** clients to 192.168.20.100 | §5.1, §5.2 | ✅ |
-| `sprint_4_dns_lookup.pcap` shows the query to R1 on UDP 53 and the response with 192.168.20.100, annotated | §6 | ✅ |
-| Node names use the `kh-` initials prefix (`kh-R1`, `kh-Client1`, `kh-Client2`, `kh-Server`) | §1, `sprint_4_topology.yaml` | ✅ |
