@@ -9,6 +9,7 @@ messages split across, or packed into, TCP chunks are handled.
 
 import argparse
 import json
+import socket
 import time
 
 
@@ -22,6 +23,31 @@ VALID_CLIENT_MESSAGES = {
     "ACTION",
     "DISCONNECT"
 }
+
+# Messages the server sends. Listed here so both programs and
+# the protocol document agree on the names.
+SERVER_MESSAGES = {
+    "LOBBY_WAIT",
+    "GAME_START",
+    "HAND",
+    "STATE_UPDATE",
+    "STATE_RESUME",
+    "ROUND_OVER",
+    "GAME_OVER",
+    "ERROR"
+}
+
+# Connection status values reported in "player_status".
+CONNECTED = "CONNECTED"
+TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
+
+# TCP keepalive tuning: start probing after 10 s of silence,
+# probe every 5 s, give up after 3 missed probes. A peer whose
+# link silently died is then noticed in about 25 s instead of
+# the OS default of roughly two hours.
+KEEPALIVE_IDLE = 10
+KEEPALIVE_INTERVAL = 5
+KEEPALIVE_COUNT = 3
 
 # Placeholder produced by receive_messages() for an unparseable line.
 MALFORMED = "MALFORMED"
@@ -57,6 +83,46 @@ def port_number(text):
         )
 
     return port
+
+
+def tune_socket(sock):
+    """
+    Socket options shared by client and server.
+
+    TCP_NODELAY turns off Nagle's algorithm. Game messages are
+    small and interactive; under 100 ms+ of injected latency,
+    Nagle plus delayed ACKs would add a full extra RTT before
+    a queued message goes out.
+
+    SO_KEEPALIVE (with the Linux/macOS tuning knobs when the
+    platform has them) lets the OS detect a peer that vanished
+    without sending FIN or RST, e.g. a CML link taken down.
+    """
+
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+    options = (
+        # macOS names the idle option TCP_KEEPALIVE.
+        ("TCP_KEEPIDLE", KEEPALIVE_IDLE),
+        ("TCP_KEEPALIVE", KEEPALIVE_IDLE),
+        ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL),
+        ("TCP_KEEPCNT", KEEPALIVE_COUNT)
+    )
+
+    for name, value in options:
+        option = getattr(socket, name, None)
+
+        if option is None:
+            continue
+
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+
+        except OSError:
+            # Not supported on this platform; the default
+            # keepalive timing still applies.
+            pass
 
 
 def create_message(msg_type, player_id, payload=None):

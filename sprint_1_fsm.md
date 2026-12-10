@@ -39,13 +39,13 @@ stateDiagram-v2
     BETTING_1 --> FORFEIT: DISCONNECT (quit)
     DRAW_PHASE --> FORFEIT: DISCONNECT (quit)
     BETTING_2 --> FORFEIT: DISCONNECT (quit)
-    BETTING_1 --> PAUSED: Connection dropped
-    DRAW_PHASE --> PAUSED: Connection dropped
-    BETTING_2 --> PAUSED: Connection dropped
-    PAUSED --> BETTING_1: Same name and IP reconnects
-    PAUSED --> DRAW_PHASE: Same name and IP reconnects
-    PAUSED --> BETTING_2: Same name and IP reconnects
-    PAUSED --> FORFEIT: 120 s reconnect timeout
+    BETTING_1 --> PAUSED: Connection dropped / STATE_UPDATE (paused) to opponent
+    DRAW_PHASE --> PAUSED: Connection dropped / STATE_UPDATE (paused) to opponent
+    BETTING_2 --> PAUSED: Connection dropped / STATE_UPDATE (paused) to opponent
+    PAUSED --> BETTING_1: Same name reconnects / STATE_RESUME to both
+    PAUSED --> DRAW_PHASE: Same name reconnects / STATE_RESUME to both
+    PAUSED --> BETTING_2: Same name reconnects / STATE_RESUME to both
+    PAUSED --> FORFEIT: 60 s grace period expires
     FORFEIT --> GAME_OVER: Award remaining player match win
 ```
 
@@ -68,6 +68,7 @@ stateDiagram-v2
 | `SHOWDOWN` | Evaluate both hands and compare rank/tie-break tuples | Outcome determined |
 | `ROUND_OVER` | Announce winner/tie and update wins/streaks | Round results recorded |
 | `CHECK_MATCH` | Test three consecutive wins or 10-round limit | Continue or end |
+| `PAUSED` | A seat is `TEMPORARILY_DISCONNECTED`; game object kept unchanged; `STATE_UPDATE` carries `paused: true`; every `ACTION` gets `ERROR GAME_PAUSED` | Same name reconnects (`STATE_RESUME`) or grace period expires |
 | `FORFEIT` | Resolve confirmed player departure during active match | Award opponent victory |
 | `GAME_OVER` | Announce match winner/draw and reason | Final message attempted |
 | `CLEANUP` | Close sockets, remove players, release resources | Shutdown complete |
@@ -111,9 +112,10 @@ stateDiagram-v2
 ## 6. Disconnects, errors, and lifecycle
 
 - **Intentional quit:** `DISCONNECT` message followed by TCP close; during a match, transition to `FORFEIT` and then `GAME_OVER`.
-- **Dropped connection:** `recv()` returns `b''`, or `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, or a keepalive timeout, without a `DISCONNECT` first. During a match the game is **paused, not ended**: every field (phase, active player, hands, deck, pot, chips, scores) is kept, the opponent gets `PLAYER_DISCONNECTED`, and every `ACTION` is refused with `GAME_PAUSED`.
-- **Reconnect:** a new connection whose `CONNECT` name and IP match the dropped player retakes that role. The server sends it `GAME_START {resumed: true}`, its `HAND`, and the current `STATE_UPDATE`, and sends `PLAYER_RECONNECTED` to the opponent. Play continues from the same phase and turn.
-- **Reconnect timeout:** if the player isn't back within 120 s, transition to `FORFEIT` (or `GAME_OVER` with reason `ABANDONED` if both players are gone).
+- **Dropped connection:** `recv()` returns `b''`, or `ConnectionResetError`, `BrokenPipeError`, `ConnectionAbortedError`, or another `OSError` such as a keepalive timeout, without a `DISCONNECT` first. A client closed with Ctrl+C sends an RST (not `DISCONNECT`), so it lands here too. During a match the game is **paused, not ended**: the seat is marked `TEMPORARILY_DISCONNECTED`, every field (phase, active player, hands, deck, pot, chips, scores) is kept, and the server logs the preserved state. The opponent gets a `STATE_UPDATE` with `paused: true`, `player_status`, `reconnect_remaining`, and `last_action` "Player_X disconnected. Waiting up to 60s for reconnect...". Clients do not prompt while paused, and every `ACTION` is refused with `GAME_PAUSED`.
+- **Reconnect:** a new connection whose `CONNECT` name matches the dropped player retakes that role. Only the name is compared; the IP is logged, since a CML client may get a new DHCP lease. The server sends `STATE_RESUME` to each connected player (one shared `seq`), carrying that player's own hand and the full public state. Play continues from the same phase and turn.
+- **Half-open takeover:** if the name belongs to a seat that still looks connected (the old link died without FIN or RST), the server closes the old socket and hands the seat to the new connection, then sends `STATE_RESUME` the same way.
+- **Reconnect timeout:** if the player isn't back within the grace period (60 s by default, set with the server's `-g`/`--grace` flag), transition to `FORFEIT` (or `GAME_OVER` with reason `ABANDONED` if both players are gone).
 - **Before match starts:** remove disconnected waiting player; keep or reset lobby as appropriate.
 - **After match ends:** reject or ignore gameplay actions, close sockets, and enter `CLEANUP`.
 - **Concurrency:** validate and mutate state under a lock; make disconnect/forfeit processing idempotent to avoid duplicate results.
@@ -130,7 +132,10 @@ stateDiagram-v2
 | `BETTING_2` | Betting closes | `SHOWDOWN` |
 | Any active phase | Out-of-turn action | `ERROR`, unchanged state |
 | Any active phase | Invalid draw index | `ERROR`, unchanged state |
-| Any active phase | Player disconnect confirmed | `FORFEIT` → `GAME_OVER` |
+| Any active phase | `DISCONNECT` (player chose `Q`) | `FORFEIT` → `GAME_OVER` |
+| Any active phase | Connection dropped without `DISCONNECT` | `PAUSED`, `STATE_UPDATE` (`paused: true`) to opponent |
+| `PAUSED` | Same name reconnects | Same phase and turn, `STATE_RESUME` to both |
+| `PAUSED` | Grace period (60 s) expires | `FORFEIT` → `GAME_OVER` |
 | `CHECK_MATCH` | Streak reaches 3 | `GAME_OVER` |
 | `CHECK_MATCH` | Round 10 ends without streak | `GAME_OVER` as draw |
 

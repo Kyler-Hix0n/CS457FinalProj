@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-This document specifies the concurrency model, thread-safety strategy, turn synchronization scheme, and score broadcast design for the two-player Five-Card Draw Poker server. It builds on `protocol_blueprint.md` (message catalog, LF-framed JSON) and `fsm_specification.md` (game states). `server.py`, `game.py`, `protocol.py`, and `client.py` implement this design. Section 10 maps each requirement to the code.
+This document specifies the concurrency model, thread-safety strategy, turn synchronization scheme, and score broadcast design for the two-player Five-Card Draw Poker server. It builds on `sprint_1_protocol.md` (message catalog, LF-framed JSON) and `sprint_1_fsm.md` (game states). `server.py`, `game.py`, `protocol.py`, and `client.py` implement this design. Section 10 maps each requirement to the code.
 
 ## 2. Concurrency Model Selection
 
@@ -33,13 +33,21 @@ Each client gets its own worker thread, which spends nearly all of its time bloc
 
 Workers are created with `daemon=True`, so a worker stuck in `recv()` cannot keep the process alive after shutdown.
 
+### 2.4 Client threads
+
+The client (`client.py`) also uses two threads so that server messages are never held up by the keyboard:
+
+- **Receive thread:** reads and frames server messages and prints each one as soon as it arrives (for example a pause or a `STATE_RESUME`), even while the player is typing. When a state message says it is this player's turn and the game is not paused, it puts a turn request on `turn_queue`.
+- **Main thread:** owns the keyboard. It takes turn requests from the queue, prompts, and sends the `ACTION`. Every state change bumps a `turn_token` (under `turn_lock`); a queued request or open prompt whose token is no longer current is dropped. On POSIX terminals stdin is polled with `select()`, so a stale prompt is cancelled instead of sending a move for an old state.
+- **Exit paths:** `Q` sends `DISCONNECT` (forfeit). Ctrl+C closes the socket with `SO_LINGER` 0, which sends an RST; the server sees `ConnectionResetError` and holds the seat. The client prints the command to rejoin with the same `-n` name.
+
 ## 3. Connection Lifecycle
 
 ```text
  LISTEN ──► ACCEPT ──► JOIN (on CONNECT) ──► LOBBY ──► SERVICE (game loop) ──► TEARDOWN
                           │                                │       ▲
-                          │                          drop  ▼       │ same name + IP
-                          │                         PAUSED (seat held 120 s) ──► FORFEIT
+                          │                          drop  ▼       │ same name (STATE_RESUME)
+                          │                         PAUSED (seat held 60 s) ──► FORFEIT
                           └── 3rd client / wrong identity: ERROR, close
 ```
 
@@ -47,19 +55,20 @@ Workers are created with `daemon=True`, so a worker stuck in `recv()` cannot kee
 
 1. Create `socket.socket(AF_INET, SOCK_STREAM)`.
 2. Set `SO_REUSEADDR` so the server can restart right away while the old port is in `TIME_WAIT`.
-3. Run `bind(("0.0.0.0", 5050))`, then `listen(2)`. The backlog of 2 holds both players while the main thread is handing the first one to its worker.
+3. Run `bind(("0.0.0.0", port))` with the port from `-p` (for example `python3 server.py -p 8080`), then `listen(2)`. The backlog of 2 holds both players while the main thread is handing the first one to its worker.
 
 ### 3.2 Accept (main thread) and join (worker thread)
 
 For each `sock, address = server_socket.accept()`, the main thread:
 
-1. Sets `sock.settimeout(SOCKET_TIMEOUT)` and enables `SO_KEEPALIVE` (see Section 5.4).
+1. Sets `sock.settimeout(SOCKET_TIMEOUT)` and calls `protocol.tune_socket(sock)`, which turns on `TCP_NODELAY` and tuned `SO_KEEPALIVE` (see Section 5.4).
 2. Starts `threading.Thread(target=handle_client, args=(sock, address), daemon=True)`. It does **not** assign a role: the role depends on the name in `CONNECT`, which only the worker reads.
 
-The worker's first message must be `CONNECT {name}`. Anything else gets `ERROR NOT_JOINED`, and a connection that sends nothing for 30 s is closed. On `CONNECT`, the worker **acquires `game_lock`** and calls `_join_locked(sock, address, name)`. The player's identity is `(name, address[0])`, meaning the name plus the IP the connection came from.
+The worker's first message must be `CONNECT {name}`. Anything else gets `ERROR NOT_JOINED`, and a connection that sends nothing for 30 s is closed. On `CONNECT`, the worker **acquires `game_lock`** and calls `_join_locked(sock, address, name)`. The player is identified by **name (alias) only**. `identities[role]` still stores `(name, ip)`, but the IP is only logged, because a CML client may get a new DHCP lease before it reconnects.
 
 - **Lobby (`WAITING_FOR_PLAYERS`):** if two players are seated, send `ERROR GAME_FULL` and close. If another seated player already uses the name, send `ERROR NAME_TAKEN` and close, so a returning player always matches exactly one seat. Otherwise assign the first free role (`Player_1`, then `Player_2`), insert `players[role] = sock` and `identities[role] = (name, ip)`, and send `LOBBY_WAIT {players_connected, players_required: 2}`.
-- **Match paused for a dropped player:** if the identity equals `identities[role]` for a role in `reconnect_deadlines`, the connection retakes that role (Section 3.6). Any other connection gets `ERROR RECONNECT_REJECTED` and is closed.
+- **Mid-match, name matches a seat:** the connection retakes that role (Section 3.6). If the seat is `TEMPORARILY_DISCONNECTED` this is a normal reconnect. If the seat still looks connected (half-open: the old link died without FIN or RST and keepalive has not noticed yet), the worker pops the old socket from `players`, calls `shutdown(SHUT_RDWR)` and `close()` on it to wake its worker, and then resumes the seat on the new socket.
+- **Mid-match, no name matches:** if a seat is paused, `ERROR RECONNECT_REJECTED` and close.
 - **Match full or over:** `ERROR GAME_FULL` and close.
 
 The **socket identifies the player**. The role is bound to the socket here and never taken from a client-supplied `player_id`. The worker then **releases `game_lock`**.
@@ -82,6 +91,7 @@ The worker that seated the second player holds the lock for this whole sequence.
 def handle_client(sock, address):
     player_id = None                                              # no seat until CONNECT
     buffer = b""
+    reason = "EOF: peer closed the connection (TCP FIN)"
     try:
         while True:
             messages, buffer, connected = receive_messages(sock, buffer)  # NO lock held
@@ -96,11 +106,11 @@ def handle_client(sock, address):
                 process_message(player_id, sock, message)         # takes game_lock
             if player_id is not None and players.get(player_id) is not sock:
                 break                                             # DISCONNECT or failed send
-    except OSError:
-        pass
+    except (ConnectionResetError, BrokenPipeError, OSError) as error:
+        reason = f"{type(error).__name__} caught ({error})"       # logged by the server
     finally:
         if player_id is not None:
-            handle_disconnect(player_id, sock)                    # takes game_lock
+            handle_disconnect(player_id, sock, reason=reason)     # takes game_lock
 ```
 
 - `buffer` and `player_id` are **local variables of the worker**, so framing state is never shared between threads.
@@ -115,9 +125,10 @@ Any of the following events triggers teardown for one player:
 |---|---|---|---|
 | `DISCONNECT {reason: QUIT}` | Worker parses the message | `handle_disconnect(player_id, sock, forfeit=True)` | Forfeit |
 | Orderly close (FIN) | `recv()` returns `b""` | Loop `break` leads to the `finally` block | Paused, seat held |
-| Reset or abort | `ConnectionResetError` / `ConnectionAbortedError` | `except` leads to the `finally` block | Paused, seat held |
+| Reset or abort (including client Ctrl+C, which closes with `SO_LINGER` 0) | `ConnectionResetError` / `ConnectionAbortedError` | `except` leads to the `finally` block | Paused, seat held |
 | Silent network drop | `SO_KEEPALIVE` probes fail, and `recv()` raises `TimeoutError` with an errno (kernel `ETIMEDOUT`) | `except` leads to the `finally` block | Paused, seat held |
 | Send to dead peer | `BrokenPipeError` during `broadcast` | Broadcast calls `_disconnect_locked(player_id, sock)` | Paused, seat held |
+| Half-open takeover | A new `CONNECT` with the same name closes the old socket (Section 3.2) | Old worker's `recv()` fails, `finally` runs | Ignored by the guard; seat already on the new socket |
 
 `handle_disconnect` acquires `game_lock` and then calls `_disconnect_locked(player_id, sock, forfeit)`, which does the following:
 
@@ -125,17 +136,19 @@ Any of the following events triggers teardown for one player:
 2. `players.pop(player_id)` and `sock.close()` (ignoring `OSError`).
 3. In the lobby, it frees the role and the name so a new client can take them.
 4. Mid-match with `forfeit=True`, it calls `end_game(opponent, "FORFEIT")`. That function broadcasts `GAME_OVER` and sets `game_over_event`.
-5. Mid-match without `forfeit`, it **keeps all game state**, records `reconnect_deadlines[player_id] = now + 120 s`, and sends `PLAYER_DISCONNECTED` to the opponent. While a seat is empty, `handle_action` answers every `ACTION` with `ERROR GAME_PAUSED`.
+5. Mid-match without `forfeit`, it **keeps the game object untouched**, marks the seat `TEMPORARILY_DISCONNECTED` by recording `reconnect_deadlines[player_id] = now + RECONNECT_TIMEOUT` (60 s by default, `-g`/`--grace`), sets `grace_logged[player_id]`, and logs the preserved state (`describe_state()`). If the opponent is still connected, it calls `broadcast_state()` with `last_action` "Player_X disconnected. Waiting up to 60s for reconnect...". That `STATE_UPDATE` carries `paused: true`, `player_status`, and `reconnect_remaining` (built by `state_payload()`). While a seat is empty, clients do not prompt and `handle_action` answers every `ACTION` with `ERROR GAME_PAUSED`.
 
-### Reconnect
+### 3.6 Reconnect
 
-When a joining connection matches a paused seat (Section 3.2), `_resume_locked` runs in the same critical section:
+When a joining connection's name matches a seat (Section 3.2), `_resume_locked` runs in the same critical section. For a half-open takeover, `_join_locked` first sets a deadline for the seat so the steps below are the same in both cases.
 
-1. Remove the deadline and set `players[player_id] = sock`.
-2. Send the returning client `GAME_START {resumed: true}`, its private `HAND`, and the current `STATE_UPDATE` (same `seq`, so the opponent sees no gap).
-3. Send `PLAYER_RECONNECTED` to the opponent. Play continues from the same phase, turn, pot, and chips.
+1. Remove the deadline and the `grace_logged` entry, and set `players[player_id] = sock`.
+2. Increment `state_seq` once.
+3. Send a `STATE_RESUME` to **each** connected player. Each copy has `your_role`, `opponent`, `resumed_player`, `max_rounds`, `starting_chips`, that recipient's private `hand`, and `state` (the full `state_payload()` with `last_action` "Player_X reconnected"). Both copies share the new `seq`. Play continues from the same phase, turn, pot, and chips.
 
-Each time around the accept loop, the main thread calls `expire_reconnects()`. Under `game_lock`, it forfeits any player whose deadline has passed: `end_game(opponent, "FORFEIT")`, or `end_game(None, "ABANDONED")` if both players are gone.
+If both players had dropped, the first one back gets a `STATE_RESUME` that still shows `paused: true` until the other returns.
+
+Each time around the accept loop, the main thread calls `expire_reconnects()`. Under `game_lock`, it logs the remaining grace time every 15 s (tracked in `grace_logged`) and forfeits any player whose deadline has passed: `end_game(opponent, "FORFEIT")`, or `end_game(None, "ABANDONED")` if both players are gone.
 
 ### 3.7 Server shutdown
 
@@ -154,8 +167,10 @@ Both workers and the main thread can reach everything below, so all of it is pro
 | Resource | Type | Written by | Read by | Corruption if unprotected |
 |---|---|---|---|---|
 | `players` | `dict[str, socket]` | Workers (join, reconnect, disconnect), main (shutdown) | Every send path, `broadcast`, pause check | `RuntimeError: dictionary changed size during iteration` in the middle of a broadcast. A message sent to a closed socket. Two clients both assigned `Player_1`. |
-| `identities` | `dict[str, (name, ip)]` | Workers (join, lobby disconnect) | Join and reconnect matching | Two players with the same name, so a returning player matches the wrong seat. |
-| `reconnect_deadlines` | `dict[str, float]` | Workers (drop, reconnect), main (`expire_reconnects`) | Join, `expire_reconnects` | A player reconnects in the same instant their deadline expires, so they are both reseated and forfeited. |
+| `identities` | `dict[str, (name, ip)]` | Workers (join, reconnect, lobby disconnect) | Join and reconnect matching (by name only; IP is logged) | Two players with the same name, so a returning player matches the wrong seat. |
+| `reconnect_deadlines` | `dict[str, float]` | Workers (drop, reconnect, takeover), main (`expire_reconnects`) | Join, `expire_reconnects`, `state_payload()` (`paused`, `player_status`, `reconnect_remaining`) | A player reconnects in the same instant their deadline expires, so they are both reseated and forfeited. A state message reports `paused` inconsistently with `players`. |
+| `grace_logged` | `dict[str, float]` | Workers (drop, reconnect), main (`expire_reconnects`) | `expire_reconnects` | Duplicate or missing grace-period log lines. |
+| `state_seq` | `int` | `broadcast_state`, `_resume_locked` | `state_payload()` | Two state messages with the same `seq`, or a skipped number, so clients warn about a gap that is not real. |
 | `game.state`, `game.phase` | `str` | `start_game`, `handle_action`, `end_round`, `end_game` | Every action validation | An action accepted after `GAME_OVER`. A phase skipped. |
 | `game.active_player` | `str` | `switch_turn`, `start_game` | Turn check in `handle_action` | **Check-then-act race:** both players pass the turn check before either switches the turn. |
 | `game.deck` | `list[str]` | `start_round`, `draw_cards` | — | Two `pop()` calls during interleaved draws give a duplicate or lost card, or an `IndexError`. |
@@ -188,13 +203,13 @@ The server uses a **single `threading.Lock` named `game_lock`** that covers ever
 
 | # | Entry point (thread) | Lock held across |
 |---|---|---|
-| CS-1 | `process_join` (worker) | capacity, name, and identity checks → role assignment or reconnect → `players[...] = sock` → `LOBBY_WAIT`, or for a reconnect `GAME_START`/`HAND`/`STATE_UPDATE`/`PLAYER_RECONNECTED` |
+| CS-1 | `process_join` (worker) | capacity and name checks → role assignment, reconnect, or half-open takeover (close old socket) → `players[...] = sock` → `LOBBY_WAIT`, or for a reconnect `STATE_RESUME` to each connected player |
 | CS-2 | `try_start_game` (worker that seated player 2) | deal → `GAME_START` ×2 → `HAND` ×2 → `STATE_UPDATE` broadcast |
 | CS-3 | `process_message` → `ACTION` (worker) | state/phase/turn checks → mutation → `HAND`/`STATE_UPDATE`/`ROUND_OVER`/`GAME_OVER` sends |
 | CS-4 | `process_message` → schema failure (worker) | sending `ERROR` only |
-| CS-5 | `handle_disconnect` (worker) | idempotency guard → `players.pop` → `close` → forfeit `GAME_OVER`, or reconnect deadline + `PLAYER_DISCONNECTED` |
+| CS-5 | `handle_disconnect` (worker) | idempotency guard → `players.pop` → `close` → forfeit `GAME_OVER`, or reconnect deadline + `grace_logged` + state log + `STATE_UPDATE` (`paused: true`) to the opponent |
 | CS-6 | Shutdown (main) | closing all sockets, clearing `players` |
-| CS-7 | `expire_reconnects` (main, about once a second) | deadline check → forfeit `GAME_OVER` |
+| CS-7 | `expire_reconnects` (main, about once a second) | deadline check → grace log every 15 s, or forfeit `GAME_OVER` |
 
 Acquire and release pattern for CS-3:
 
@@ -212,7 +227,7 @@ def process_message(player_id, sock, message):
                                                     # validate → mutate → broadcast
                                                     # release (also on exception)
     elif message["msg_type"] == "DISCONNECT":
-        handle_disconnect(player_id)                # CS-5: acquires internally
+        handle_disconnect(player_id, sock, forfeit=True)  # CS-5: acquires internally
 ```
 
 Broadcast failure handling while the lock is held (no recursion into the lock):
@@ -224,9 +239,9 @@ def broadcast(message):                             # caller holds game_lock
         try:
             send_message(sock, message)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
-            dead.append(player_id)
-    for player_id in dead:
-        _disconnect_locked(player_id)               # does NOT re-acquire game_lock
+            dead.append((player_id, sock))
+    for player_id, sock in dead:
+        _disconnect_locked(player_id, sock)         # does NOT re-acquire game_lock
 ```
 
 ### 5.4 Bounding time spent holding the lock
@@ -235,7 +250,7 @@ The lock is held while sending, so a peer that stops reading could block `sendal
 
 - Each client socket gets `settimeout(SOCKET_TIMEOUT)` (30 s). A stalled `sendall()` then raises `TimeoutError`, and the peer is treated as disconnected.
 - The same timeout also applies to `recv()`. A waiting player can legitimately stay silent for a long time while the opponent thinks, so a `recv()` timeout is **not** a disconnect. The worker checks `error.errno is None` (Python's socket timeout) and loops again. A kernel `ETIMEDOUT` has an errno and is treated as a dead peer.
-- `SO_KEEPALIVE` lets the OS detect a peer that disappeared without sending FIN or RST.
+- `protocol.tune_socket()` (called by both server and client) enables `SO_KEEPALIVE` with idle 10 s, interval 5 s, and 3 probes, so the OS detects a peer that disappeared without sending FIN or RST in about 25 s instead of the default of roughly two hours. It also sets `TCP_NODELAY`, so small messages are sent right away instead of waiting on Nagle's algorithm.
 - Messages are small (well under 1 KiB) compared with socket buffers (tens of KiB), so in normal play a send never blocks.
 
 ### 5.5 Race-condition analysis
@@ -245,14 +260,14 @@ The lock is held while sending, so a peer that stops reading could block `sendal
 | R1 | Both players submit `ACTION` at the same instant | Both read `active_player == Player_1` before either switches. Two moves are applied for one turn. | CS-3 serializes them. The second worker sees the updated `active_player` and gets `ERROR OUT_OF_TURN`, or its move is valid if the turn has really passed to it. |
 | R2 | Player 1 sends `DRAW` twice in quick succession | Two concurrent `deck.pop()` sequences | Both messages come from the same worker, so they are handled one after the other. The second sees `active_player == Player_2` and is rejected. |
 | R3 | A disconnect while the other worker is broadcasting | `players` changes size while being iterated, or a send goes to a closed socket | CS-5 cannot start until CS-3 releases the lock. The broadcast also iterates over a `list()` snapshot. |
-| R4 | EOF and a broadcast send failure both detect the same dead player | The departure is handled twice: two `PLAYER_DISCONNECTED` notices, or two forfeits and two `GAME_OVER` messages | The `if players.get(player_id) is not sock: return` guard runs under the lock, so only the first detection does anything. |
+| R4 | EOF and a broadcast send failure both detect the same dead player | The departure is handled twice: two pause `STATE_UPDATE`s and a reset deadline, or two forfeits and two `GAME_OVER` messages | The `if players.get(player_id) is not sock: return` guard runs under the lock, so only the first detection does anything. |
 | R5 | `ERROR` to Player 1 from its own worker while Player 2's worker broadcasts `STATE_UPDATE` to Player 1 | Interleaved bytes produce a corrupt JSON line on Player 1's socket | Rule 3: every send runs under `game_lock`, so the frames on one socket stay whole. |
 | R6 | A player's `ACTION` arrives before `start_game` finishes | The action runs against a half-dealt game | Its worker blocks on the lock until CS-2 is finished, then sees `state == PLAYER_TURN`. |
 | R7 | Two clients send `CONNECT` at the same time | Two sockets assigned `Player_2` | Each join is handled under CS-1, so the capacity check and the insert into `players` are atomic. |
-| R9 | A dropped player reconnects before their old worker has finished cleanup | The old worker's `finally` removes the **new** socket, and the player is dropped again | The guard compares sockets (`players.get(player_id) is not sock`), so the stale worker's cleanup does nothing. |
+| R9 | A dropped player reconnects before their old worker has finished cleanup, or takes over a half-open seat whose old socket `_join_locked()` just closed | The old worker's `finally` removes the **new** socket, pauses the game, and the player is dropped again | The guard compares sockets (`players.get(player_id) is not sock`), so the stale worker's cleanup does nothing. |
 | R10 | A player reconnects in the same second their deadline expires | Reseated and forfeited at once | The join (CS-1) and `expire_reconnects` (CS-7) both run under `game_lock`. Whichever runs first removes the deadline, so the other sees a consistent result. |
-| R11 | The opponent acts while the seat is empty | A move is applied that the missing player never sees, or a broadcast is skipped | `handle_action` checks `len(players) < 2` under the lock and answers `ERROR GAME_PAUSED` without changing state. |
-| R8 | A disconnect lands between `ROUND_OVER` and the next deal | A hand is sent to a closed socket | `send_hand` skips players who aren't in `players`. The new hand stays in the saved game, and the player receives it on reconnect. Until then every `ACTION` gets `GAME_PAUSED`. |
+| R11 | The opponent acts while the seat is empty | A move is applied that the missing player never sees, or a broadcast is skipped | Clients do not prompt while `paused` is true, and `handle_action` checks `len(players) < 2` under the lock and answers `ERROR GAME_PAUSED` without changing state. |
+| R8 | A disconnect lands between `ROUND_OVER` and the next deal | A hand is sent to a closed socket | `send_hand` skips players who aren't in `players`. The new hand stays in the saved game, and the player receives it in `STATE_RESUME` on reconnect. Until then every `ACTION` gets `GAME_PAUSED`. |
 
 ## 6. Turn Enforcement & Move Validation
 
@@ -278,8 +293,8 @@ The lock is held while sending, so a peer that stops reading could block `sendal
 2. **All or nothing before the next change.** The broadcast loop sends to every connected player **before** `game_lock` is released. No later move can be applied, and no other message sent, until both clients have the update in their TCP send buffers.
 3. **Same order for both clients.** Every send happens under one lock and TCP keeps the byte order on each connection, so both clients see the message sequence (`STATE_UPDATE` → `ROUND_OVER` → `HAND` → `STATE_UPDATE` …) in the same relative order.
 4. **Private data stays private.** `HAND` is sent with `send_message(players[pid], …)` to its owner only and is never passed to `broadcast`. `public_state()` contains no cards.
-5. **Failure isolation.** If the send to one client fails, that client goes through the disconnect path: the game is paused and their seat is held for a reconnect. The other client still gets the broadcast, followed by `PLAYER_DISCONNECTED`.
-6. **Ordering check.** Every `STATE_UPDATE` carries a `seq` counter that is incremented under the lock. The client prints a warning if it ever sees a gap.
+5. **Failure isolation.** If the send to one client fails, that client goes through the disconnect path: the game is paused and their seat is held for a reconnect. The other client still gets the broadcast, followed by a `STATE_UPDATE` with `paused: true`.
+6. **Ordering check.** Every `STATE_UPDATE` carries a `seq` counter that is incremented under the lock. The client prints a warning if it ever sees a gap. A reconnect sends `STATE_RESUME` to both players with one new shared `seq`; the client treats it as a fresh baseline.
 
 ## 8. Score & Leaderboard Synchronization
 
@@ -322,7 +337,7 @@ The score change and both broadcasts happen under the same lock acquisition, so 
 
 ## 9. State & Score Broadcast Sequence Diagram
 
-The diagram shows every protocol message the game uses: `CONNECT`, `LOBBY_WAIT`, `GAME_START`, `HAND`, `ACTION` (`CHECK`, `BET`, `CALL`, `ALL_IN`, `FOLD`, `DRAW`), `STATE_UPDATE`, `ERROR`, `ROUND_OVER`, `PLAYER_DISCONNECTED`, `PLAYER_RECONNECTED`, `GAME_OVER`, and `DISCONNECT`.
+The diagram shows every protocol message the game uses: `CONNECT`, `LOBBY_WAIT`, `GAME_START`, `HAND`, `ACTION` (`CHECK`, `BET`, `CALL`, `ALL_IN`, `FOLD`, `DRAW`), `STATE_UPDATE` (including the paused form), `ERROR`, `ROUND_OVER`, `STATE_RESUME`, `GAME_OVER`, and `DISCONNECT`.
 
 To keep it readable, the server is drawn as one participant. Internally, each message is handled by the worker thread of the client that sent it, and every server step shown runs inside one `game_lock` critical section (Sections 3 and 5). The round uses the real phase order: `BETTING_1` → `DRAW_PHASE` → `BETTING_2` → showdown, with `Player_1` acting first.
 
@@ -408,17 +423,19 @@ sequenceDiagram
     end
 
     Note over C1,C2: Mid-match drop and reconnect
-    C2--xS: Connection drops without DISCONNECT
-    Note over S: Keep all game state, hold the seat 120 s
-    S-->>C1: PLAYER_DISCONNECTED (Player_2, 120 s)
+    C2--xS: Connection drops without DISCONNECT (EOF, RST, or keepalive timeout)
+    Note over S: Mark Player_2 TEMPORARILY_DISCONNECTED, keep all game state, hold the seat 60 s
+    S-->>C1: STATE_UPDATE (paused true, Player_2 TEMPORARILY_DISCONNECTED, 59 s left)
     C1->>S: ACTION (CHECK)
     S-->>C1: ERROR (GAME_PAUSED) - state unchanged
-    alt Same name and IP within 120 s
+    alt Same name within 60 s
         C2->>S: CONNECT (name Blake)
-        S-->>C2: GAME_START (resumed true)
-        S-->>C2: HAND (same cards)
-        S-->>C2: STATE_UPDATE (same turn, pot, and chips)
-        S-->>C1: PLAYER_RECONNECTED (Player_2)
+        Note over S: Reseat Player_2, one new seq for both
+        par Resume to both
+            S-->>C1: STATE_RESUME (Player_1 hand, state, paused false)
+        and
+            S-->>C2: STATE_RESUME (Player_2 hand, same turn, pot, and chips)
+        end
     else Deadline passes
         S-->>C1: GAME_OVER (winner Player_1, FORFEIT)
     end
@@ -442,7 +459,7 @@ The rest of the round uses the same validate, mutate, and broadcast pattern. A `
 
 **Round over and score sync.** A `CALL` leads to a showdown, and a `FOLD` gives the pot to the opponent. In the same critical section, the server pays the pot, updates wins and streaks, and broadcasts `ROUND_OVER` with the full score table to both clients. If the match continues, it deals the next round and broadcasts a `STATE_UPDATE`. Otherwise it broadcasts `GAME_OVER` (out of chips, three wins in a row, or the round limit). Both clients get the same score table in the same order, and no move from the next round can arrive in between.
 
-**Drop and reconnect.** If a connection closes without `DISCONNECT`, the server keeps the whole game, holds the seat for 120 s, and sends `PLAYER_DISCONNECTED` to the other client. Moves during the pause get `ERROR GAME_PAUSED`. A client that reconnects with the same name and IP gets `GAME_START {resumed: true}`, the same `HAND`, and the current `STATE_UPDATE`, and the opponent gets `PLAYER_RECONNECTED`. If the deadline passes first, the missing player forfeits.
+**Drop and reconnect.** If a connection closes without `DISCONNECT` (including a client Ctrl+C, which sends an RST), the server marks the seat `TEMPORARILY_DISCONNECTED`, keeps the whole game, holds the seat for 60 s, and sends the other client a `STATE_UPDATE` with `paused: true`. That client stops prompting, and any move during the pause gets `ERROR GAME_PAUSED`. A client that reconnects with the same name (the IP may differ) gets its seat back, and the server sends `STATE_RESUME` to both clients, each with its own hand and the same public state. If the old connection still looked open (half-open), the server closes it and gives the seat to the new one in the same way. If the deadline passes first, the missing player forfeits.
 
 **Quit.** `DISCONNECT {reason: QUIT}` is a deliberate exit, so the opponent wins by forfeit right away. The server then closes every socket and shuts down.
 
@@ -454,14 +471,18 @@ The rest of the round uses the same validate, mutate, and broadcast pattern. A `
 | Single `game_lock` and the `_locked` convention | `server.py` shared state section, `_disconnect_locked()` |
 | Every send under `game_lock` (R5) | `process_message()` wraps the schema-error send. All other sends run inside locked entry points. |
 | Join under the lock on `CONNECT`, third client gets `GAME_FULL` (CS-1, R7) | `process_join()` → `_join_locked()`. The accept loop runs for the whole match. |
-| Saved game, reconnect by name and IP, 120 s forfeit (3.5, R9–R11) | `_disconnect_locked()`, `_resume_locked()`, `expire_reconnects()`, `RECONNECT_TIMEOUT` |
+| Saved game, `TEMPORARILY_DISCONNECTED` seat, pause broadcast (3.5, R11) | `_disconnect_locked()` (deadline, `grace_logged`, `describe_state()` log, `broadcast_state()`), `state_payload()` (`paused`, `player_status`, `reconnect_remaining`) |
+| Reconnect by name only, `STATE_RESUME` to both, 60 s forfeit (3.6, R9, R10) | `_join_locked()` name match, `_resume_locked()` (one `state_seq` bump, `STATE_RESUME` per seat), `expire_reconnects()`, `RECONNECT_TIMEOUT` and the `-g`/`--grace` flag |
+| Half-open takeover (3.2, R9) | `_join_locked()` (`players.pop`, `shutdown(SHUT_RDWR)`, `close()`, then `_resume_locked()`); stale cleanup stopped by the `_disconnect_locked()` socket guard |
 | Idempotent disconnect and forfeit (R3, R4, R9) | `handle_disconnect()` → `_disconnect_locked()` socket guard. `end_game()` also ignores a second call. |
 | Validate before mutating (Section 6) | `handle_action()` → `validate_action()`, state, turn, then `PokerGame.action_error()`, and only then `apply_action()` |
 | FSM phase rules: two checks or a call close betting, no raise, `DRAW` once and only in `DRAW_PHASE` | `game.py` `action_error()`, `apply_action()`, `close_betting()` |
 | First-player rule (40% for the previous winner) | `game.py` `choose_first_player()` |
-| Bounded send time and silent-drop detection (5.4) | `SOCKET_TIMEOUT`, `SO_KEEPALIVE`, errno check in `handle_client()` |
-| `seq` ordering check (Section 7) | `broadcast_state()`, client `STATE_UPDATE` handler |
+| Bounded send time and silent-drop detection (5.4) | `SOCKET_TIMEOUT`, `protocol.tune_socket()` (`TCP_NODELAY`, keepalive 10 s / 5 s / 3), errno check in `handle_client()` |
+| `seq` ordering check (Section 7) | `broadcast_state()`, `_resume_locked()`, client `apply_state()` (reset on `STATE_RESUME`) |
 | `MALFORMED_JSON` and byte-level framing | `protocol.py` `receive_messages()` (byte buffer), `validate_message()` |
 | Client re-prompts after `ERROR` and offers only legal actions | `client.py` `legal_choices()`, `ERROR` handler |
+| Client receive thread vs. keyboard thread, stale-prompt cancel, no prompt while paused (2.4) | `client.py` `receive_loop()`, `turn_queue`, `request_turn()`/`cancel_turn()`, `read_line()` (`select()`), `is_my_turn()` |
+| Ctrl+C is a drop (RST), `Q` is a forfeit | `client.py` `abort_connection()` (`SO_LINGER` 0), `send_quit()` |
 
-**Known naming difference:** score payloads use flat keys (`player_1_wins` and so on), while the Sprint 1 blueprint shows `wins: {...}` objects. Messages also include `pot`, `current_bet`, `first_player`, and `seq`, which the blueprint doesn't list.
+**Field names:** score payloads use flat keys (`player_1_wins`, `player_1_streak`, and so on). `sprint_1_protocol.md` was updated in Sprint 5 so every example uses the exact field names the server sends.

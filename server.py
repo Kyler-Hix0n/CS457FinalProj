@@ -2,12 +2,12 @@
 Authoritative two-player five-card draw poker server.
 
 Usage:
-    python3 server.py -p <port>
+    python3 server.py -p <port> [-g <grace_seconds>]
 
 Listens on 0.0.0.0 so clients on any interface can connect.
 Each accepted client gets its own worker thread; all shared
 game state is guarded by a single lock (see
-docs/concurrency_design.md).
+sprint_2_concurrency.md).
 """
 
 import argparse
@@ -21,7 +21,10 @@ from protocol import (
     send_message,
     receive_messages,
     validate_message,
-    validate_action
+    validate_action,
+    tune_socket,
+    CONNECTED,
+    TEMPORARILY_DISCONNECTED
 )
 
 from game import (
@@ -46,8 +49,12 @@ ACCEPT_TIMEOUT = 1.0
 SHUTDOWN_GRACE = 5
 
 # How long a player who drops mid-match has to reconnect
-# before they forfeit.
-RECONNECT_TIMEOUT = 120
+# before they forfeit. Overridden by -g on the command line.
+RECONNECT_TIMEOUT = 60
+
+# How often the server logs the remaining grace time while a
+# player is TEMPORARILY_DISCONNECTED.
+GRACE_LOG_INTERVAL = 15
 
 
 # --------------------------------------------------
@@ -83,9 +90,12 @@ players = {}
 # mid-match so they can reclaim their seat.
 identities = {}
 
-# Players who dropped mid-match: role -> time.monotonic()
-# deadline for reconnecting.
+# Players who dropped mid-match (TEMPORARILY_DISCONNECTED):
+# role -> time.monotonic() deadline for reconnecting.
 reconnect_deadlines = {}
+
+# role -> monotonic time of the last grace-period log line.
+grace_logged = {}
 
 worker_threads = []
 
@@ -197,6 +207,53 @@ def broadcast(message):
         )
 
 
+def player_status(player_id):
+
+    if player_id in players:
+        return CONNECTED
+
+    if player_id in reconnect_deadlines:
+        return TEMPORARILY_DISCONNECTED
+
+    return "EMPTY"
+
+
+def grace_remaining(player_id):
+
+    deadline = reconnect_deadlines.get(player_id)
+
+    if deadline is None:
+        return None
+
+    return max(0, int(deadline - time.monotonic()))
+
+
+def state_payload(last_action):
+    """
+    Public game state plus connection status. "paused" is true
+    while either seat is TEMPORARILY_DISCONNECTED; clients do
+    not prompt for a move while paused.
+    """
+
+    payload = game.public_state()
+
+    payload["last_action"] = last_action
+    payload["seq"] = state_seq
+    payload["paused"] = bool(reconnect_deadlines)
+
+    payload["player_status"] = {
+        player_id: player_status(player_id)
+        for player_id in ("Player_1", "Player_2")
+    }
+
+    payload["reconnect_remaining"] = {
+        player_id: grace_remaining(player_id)
+        for player_id in reconnect_deadlines
+    }
+
+    return payload
+
+
 def broadcast_state(last_action=None):
     """
     Send the current public game state to both players.
@@ -206,38 +263,26 @@ def broadcast_state(last_action=None):
 
     state_seq += 1
 
-    payload = game.public_state()
-
-    payload["last_action"] = last_action
-    payload["seq"] = state_seq
-
     message = create_message(
         "STATE_UPDATE",
         "SERVER",
-        payload
+        state_payload(last_action)
     )
 
     broadcast(message)
 
 
-def send_state_to(player_id, last_action):
-    """
-    Send the current public state to one player without
-    advancing seq, so the other player sees no gap.
-    """
+def describe_state():
+    """One-line summary of the preserved game state for logs."""
 
-    payload = game.public_state()
-
-    payload["last_action"] = last_action
-    payload["seq"] = state_seq
-
-    send_to(
-        player_id,
-        create_message(
-            "STATE_UPDATE",
-            "SERVER",
-            payload
-        )
+    return (
+        f"round {game.round_number}/{game.max_rounds}, "
+        f"phase {game.phase}, "
+        f"turn {game.active_player}, "
+        f"pot {game.pot}, "
+        f"chips P1={game.chips['Player_1']} "
+        f"P2={game.chips['Player_2']}, "
+        f"score {game.player_1_wins}-{game.player_2_wins}"
     )
 
 
@@ -280,7 +325,7 @@ def send_all_hands():
 # GAME START (caller holds game_lock)
 # --------------------------------------------------
 
-def game_start_message(player_id, resumed=False):
+def game_start_message(player_id):
 
     return create_message(
         "GAME_START",
@@ -291,8 +336,7 @@ def game_start_message(player_id, resumed=False):
             "round": game.round_number,
             "max_rounds": game.max_rounds,
             "first_player": game.first_player,
-            "starting_chips": STARTING_CHIPS,
-            "resumed": resumed
+            "starting_chips": STARTING_CHIPS
         }
     )
 
@@ -544,18 +588,19 @@ def handle_action(player_id, sock, payload):
 # DISCONNECT HANDLING
 # --------------------------------------------------
 
-def handle_disconnect(player_id, sock, forfeit=False):
+def handle_disconnect(player_id, sock, forfeit=False, reason="EOF"):
 
     with game_lock:
 
         _disconnect_locked(
             player_id,
             sock,
-            forfeit
+            forfeit,
+            reason
         )
 
 
-def _disconnect_locked(player_id, sock, forfeit=False):
+def _disconnect_locked(player_id, sock, forfeit=False, reason="send failed"):
     """
     Remove a player's socket. Safe to call more than once for
     the same departure: only the first call does anything.
@@ -571,8 +616,8 @@ def _disconnect_locked(player_id, sock, forfeit=False):
         return
 
     log(
-        player_id,
-        "disconnected"
+        f"[DISCONNECT] {player_id} ({identities.get(player_id, ('?',))[0]})"
+        f" dropped: {reason}"
     )
 
     players.pop(
@@ -611,21 +656,30 @@ def _disconnect_locked(player_id, sock, forfeit=False):
 
         return
 
+    # Keep the game object exactly as it is: nothing about the
+    # hands, pot, chips, scores or turn changes while paused.
     reconnect_deadlines[player_id] = (
         time.monotonic() + RECONNECT_TIMEOUT
     )
 
-    send_to(
-        opponent,
-        create_message(
-            "PLAYER_DISCONNECTED",
-            "SERVER",
-            {
-                "player": player_id,
-                "reconnect_timeout": RECONNECT_TIMEOUT
-            }
-        )
+    grace_logged[player_id] = time.monotonic()
+
+    log(
+        f"[STATE] {player_id} marked {TEMPORARILY_DISCONNECTED}. "
+        f"Game state preserved in memory: {describe_state()}"
     )
+
+    log(
+        f"[STATE] Holding seat for {RECONNECT_TIMEOUT}s grace period. "
+        f"Game paused until {player_id} reconnects."
+    )
+
+    if opponent in players:
+
+        broadcast_state(
+            f"{player_id} disconnected. Waiting up to "
+            f"{RECONNECT_TIMEOUT}s for reconnect..."
+        )
 
 
 def expire_reconnects():
@@ -643,13 +697,24 @@ def expire_reconnects():
         ):
 
             if now < deadline:
+
+                if now - grace_logged.get(player_id, 0) >= GRACE_LOG_INTERVAL:
+
+                    grace_logged[player_id] = now
+
+                    log(
+                        f"[STATE] Waiting for {player_id} to reconnect: "
+                        f"{int(deadline - now)}s left. "
+                        f"Preserved: {describe_state()}"
+                    )
+
                 continue
 
             del reconnect_deadlines[player_id]
 
             log(
-                player_id,
-                "did not reconnect in time"
+                f"[STATE] Grace period expired: {player_id} did not "
+                "reconnect in time. Ending match."
             )
 
             opponent = other_player(
@@ -729,6 +794,9 @@ def handle_client(sock, address):
     # Per-connection framing buffer: local to this thread.
     buffer = b""
 
+    # Why this connection ended, for the disconnect log.
+    reason = "EOF: peer closed the connection (TCP FIN)"
+
     try:
 
         while True:
@@ -787,16 +855,44 @@ def handle_client(sock, address):
             ):
                 break
 
+    except ConnectionResetError as error:
+
+        # Peer aborted (RST): killed client, Ctrl+C, network drop.
+        reason = f"ConnectionResetError caught ({error})"
+
+        log(
+            f"[ERROR] ConnectionResetError from {player_id or address}: "
+            f"{error}"
+        )
+
+    except BrokenPipeError as error:
+
+        reason = f"BrokenPipeError caught ({error})"
+
+        log(
+            f"[ERROR] BrokenPipeError for {player_id or address}: {error}"
+        )
+
     except OSError as error:
 
-        # Reset, abort, broken pipe, timeout, or the socket
-        # was closed by another thread during cleanup.
-        log(
-            "Connection error for",
-            player_id or address,
-            ":",
-            error
-        )
+        # Abort, keepalive/kernel timeout, or the socket was
+        # closed by another thread (seat reclaimed, shutdown).
+        reason = f"{type(error).__name__} caught ({error})"
+
+        if player_id is not None and players.get(player_id) is not sock:
+
+            # Our socket was closed on purpose (seat taken over
+            # by a reconnect, or shutdown). Nothing to report.
+            pass
+
+        else:
+
+            log(
+                "Connection error for",
+                player_id or address,
+                ":",
+                error
+            )
 
     finally:
 
@@ -812,7 +908,8 @@ def handle_client(sock, address):
 
             handle_disconnect(
                 player_id,
-                sock
+                sock,
+                reason=reason
             )
 
 
@@ -905,7 +1002,7 @@ def _reject_locked(sock, code, text):
 def _join_locked(sock, address, name):
     """
     Seat a new player in the lobby, or give a dropped player
-    their seat back. The identity is the name plus the IP the
+    their seat back. A returning player is matched by name; the IP the
     player connects from.
     """
 
@@ -977,23 +1074,57 @@ def _join_locked(sock, address, name):
             "The match is over."
         )
 
-    for player_id in reconnect_deadlines:
+    # A returning player is recognized by their alias. The IP
+    # is only logged: a CML client may get a new DHCP lease.
+    for player_id, (seated_name, seated_ip) in list(identities.items()):
 
-        if identities.get(player_id) == identity:
+        if seated_name != name:
+            continue
 
-            _resume_locked(
-                player_id,
-                sock
+        if player_id in players:
+
+            # The old connection is still open on our side,
+            # e.g. the link died without FIN/RST and keepalive
+            # has not noticed yet. The player is clearly back,
+            # so the new socket takes over the seat.
+            log(
+                f"[RECONNECT] {player_id} ({name}) is back from "
+                f"{address[0]} while the old connection from "
+                f"{seated_ip} still looks open; replacing it."
             )
 
-            return player_id, False
+            old_sock = players.pop(player_id)
+
+            try:
+                # shutdown() wakes the old worker's blocked recv().
+                old_sock.shutdown(socket.SHUT_RDWR)
+
+            except OSError:
+                pass
+
+            try:
+                old_sock.close()
+
+            except OSError:
+                pass
+
+            reconnect_deadlines[player_id] = time.monotonic()
+
+        identities[player_id] = identity
+
+        _resume_locked(
+            player_id,
+            sock
+        )
+
+        return player_id, False
 
     if reconnect_deadlines:
         return _reject_locked(
             sock,
             "RECONNECT_REJECTED",
             "A match is paused. Only the player who left can "
-            "rejoin, using the same name from the same computer."
+            "rejoin, using the same name they joined with."
         )
 
     return _reject_locked(
@@ -1009,41 +1140,51 @@ def _resume_locked(player_id, sock):
     their screen up to date.
     """
 
+    global state_seq
+
     del reconnect_deadlines[player_id]
+    grace_logged.pop(player_id, None)
 
     players[player_id] = sock
 
     log(
-        player_id,
-        "reconnected"
+        f"[RECONNECT] {player_id} ({identities[player_id][0]}) "
+        f"re-attached from {identities[player_id][1]}. "
+        f"Restoring: {describe_state()}"
     )
 
-    send_to(
-        player_id,
-        game_start_message(
-            player_id,
-            resumed=True
-        )
-    )
+    # One STATE_RESUME per connected player, each carrying that
+    # player's private hand plus the shared state. Both share
+    # one new seq number.
+    state_seq += 1
 
-    send_hand(
-        player_id
-    )
+    last_action = f"{player_id} reconnected"
 
-    send_state_to(
-        player_id,
-        f"{player_id} reconnected"
-    )
+    for seat in list(players):
 
-    send_to(
-        other_player(player_id),
-        create_message(
-            "PLAYER_RECONNECTED",
+        message = create_message(
+            "STATE_RESUME",
             "SERVER",
             {
-                "player": player_id
+                "your_role": seat,
+                "opponent": other_player(seat),
+                "resumed_player": player_id,
+                "max_rounds": game.max_rounds,
+                "starting_chips": STARTING_CHIPS,
+                "hand": game.get_hand(seat),
+                "state": state_payload(last_action)
             }
         )
+
+        send_to(
+            seat,
+            message
+        )
+
+    log(
+        f"[RECONNECT] STATE_RESUME sent to {', '.join(players)}. "
+        + ("Game resumed." if not reconnect_deadlines else
+           "Still waiting for the other player.")
     )
 
 
@@ -1106,7 +1247,7 @@ def parse_args():
             "Two-player five-card draw poker server. "
             f"Listens on {HOST} at the given TCP port."
         ),
-        epilog="example: python3 server.py -p 5050"
+        epilog="example: python3 server.py -p 8080"
     )
 
     parser.add_argument(
@@ -1117,7 +1258,23 @@ def parse_args():
         help="TCP port to listen on (1024-65535)"
     )
 
-    return parser.parse_args()
+    parser.add_argument(
+        "-g",
+        "--grace",
+        type=int,
+        default=RECONNECT_TIMEOUT,
+        help=(
+            "seconds a disconnected player has to reconnect "
+            f"before forfeiting (default {RECONNECT_TIMEOUT})"
+        )
+    )
+
+    args = parser.parse_args()
+
+    if args.grace < 1:
+        parser.error("grace period must be at least 1 second")
+
+    return args
 
 
 # --------------------------------------------------
@@ -1126,8 +1283,12 @@ def parse_args():
 
 def main():
 
+    global RECONNECT_TIMEOUT
+
     args = parse_args()
     port = args.port
+
+    RECONNECT_TIMEOUT = args.grace
 
     try:
         server_socket.bind(
@@ -1154,7 +1315,8 @@ def main():
     )
 
     log(
-        f"Poker server listening on {HOST}:{port}"
+        f"Poker server listening on {HOST}:{port} "
+        f"(reconnect grace period {RECONNECT_TIMEOUT}s)"
     )
 
     try:
@@ -1180,12 +1342,9 @@ def main():
                 SOCKET_TIMEOUT
             )
 
-            # Lets the OS notice a peer that vanished without
-            # sending FIN or RST.
-            sock.setsockopt(
-                socket.SOL_SOCKET,
-                socket.SO_KEEPALIVE,
-                1
+            # TCP_NODELAY plus tuned keepalive (see protocol.py).
+            tune_socket(
+                sock
             )
 
             # The worker reads CONNECT and decides whether this
