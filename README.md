@@ -27,7 +27,8 @@ If a client drops mid-match (Ctrl+C, closed terminal, network failure), the serv
 | `sprint_4_network_report.md` / `.pdf` | Sprint 4 network verification report |
 | `sprint_4_dns_lookup.pcap` | Sprint 4 DNS capture |
 | `sprint_5_report.md` | Sprint 5 report: impairment and reconnect testing, architecture, retrospective |
-| `sprint_5_degraded_network.pcap` | Sprint 5 capture of gameplay under CML link impairment |
+| `sprint_5_degraded_network.pcap` | Sprint 5 capture of gameplay under CML link impairment (full 5-round match) |
+| `sprint_5_disconnect_reconnect.pcap` | Sprint 5 capture of a client drop (RST) and reconnect with `STATE_RESUME` under impairment |
 | `docs/` | Sprint 3 execution log, Sprint 4 screenshots, Sprint 5 screenshots, AI prompt log |
 
 ## Running locally (one computer)

@@ -3,7 +3,7 @@
 **Project:** Two-Player Five-Card Draw Poker (CS457 Final Project)
 **Author:** Kyler Hixon
 **Repository:** https://github.com/Kyler-Hix0n/CS457FinalProj
-**Video walkthrough:** `sprint_5_video_walkthrough.mp4` <!-- TODO: or paste a direct streamable URL here if the MP4 is too large for Git -->
+**Video walkthrough:** `sprint_5_video_walkthrough.mp4`
 
 Screenshots for this report are stored in `docs/sprint_5_images/`.
 
@@ -28,12 +28,13 @@ Applied to link `kh-R1-GigabitEthernet0/3 <-> kh-Server-eth0`:
 
 | Parameter | Value |
 |---|---|
-| Latency | <!-- TODO --> 150 ms |
-| Jitter | <!-- TODO --> 20 ms |
-| Packet loss | <!-- TODO --> 8 % |
+| Latency | 150 ms |
+| Jitter | 20 ms |
+| Packet loss | 8 % |
 
 ![CML link condition on Gi0/3](docs/sprint_5_images/01_cml_link_condition.png)
-<!-- TODO: screenshot of the Link Conditioning pane showing the values above -->
+
+*CML Link Condition pane for the Gi0/3 ↔ kh-Server eth0 link: bandwidth 0 (unlimited), latency 150 ms, jitter 20 ms, loss 8 %, enabled.*
 
 Baseline vs. impaired round-trip time, measured with `ping -4 -c 10 server.hixon.edu` from kh-Client1:
 
@@ -44,30 +45,60 @@ TODO: paste ping output with the impairment (expect ~150 ms+ and some % packet l
 
 ## A.3 Wireshark link degradation analysis (`sprint_5_degraded_network.pcap`)
 
-The capture was taken with CML's packet capture on the impaired Gi0/3 link while both players played several rounds, and one player was disconnected and reconnected. Display filter for game traffic: `tcp.port == 8080`.
+The capture was taken with CML's packet capture on the impaired Gi0/3 link (22:13:39 to 22:15:51, 131.6 s, 224 frames) while both players played a full match: rounds 1 to 5, ending in `GAME_OVER` with reason `THREE_CONSECUTIVE_WINS`. Display filter for game traffic: `tcp.port == 8080`. kh-Client1 is 192.168.10.2:45582 and kh-Client2 is 192.168.11.2:44306. The disconnect and reconnect were captured separately in `sprint_5_disconnect_reconnect.pcap` (see A.3.4).
+
+Summary from *Statistics → Expert Information*:
+
+| Expert item | Count |
+|---|---|
+| Suspected retransmission | 17 |
+| Duplicate ACK | 14 (13 × `#1`, 1 × `#2`) |
+| Previous segment(s) not captured | 15 |
+| D-SACK sequence | 1 |
+| Ambiguous ACK (Karn) | 2 |
+| `tcp.analysis.ack_rtt` samples | 90 |
 
 ### A.3.1 TCP retransmissions: `tcp.analysis.retransmission`
 
 ![Retransmissions](docs/sprint_5_images/02_wireshark_retransmissions.png)
-<!-- TODO: annotate one retransmitted segment: the original frame number, the retransmitted frame number, and the time between them -->
 
-TODO: one paragraph. Example: *Frame N carried a `STATE_UPDATE` from the server (192.168.20.100:8080 → client). It was dropped by the link condition, so no ACK came back. After the retransmission timeout (about X ms), the server re-sent the same bytes (same sequence number) in frame M, which Wireshark flags as `[TCP Retransmission]`. Count of retransmissions in the trace: K (Statistics → Expert Information).*
+*Figure 2. Filter `tcp.analysis.retransmission`: all 17 flagged frames. (1) frame 26 and (2) frames 41/42/44 are reordered originals; (3) frame 58 is the single real RTO retransmission.*
+
+![Reordering vs. retransmission: TSval](docs/sprint_5_images/02b_wireshark_reorder_tsval.png)
+
+*Figure 2b. Frames 24 and 26: frame 26 is labelled a retransmission but its TSval (101620107) is older than frame 24's (101620108), so it was sent first and delayed by jitter.*
+
+Wireshark flags 17 frames as retransmissions, but the TCP timestamps show that only one of them is a timeout retransmission. **Frame 56** (36.895 s) carried a 530-byte `STATE_UPDATE` from the server (192.168.20.100:8080 → kh-Client1) after Player_1 bet 2 in round 2. No ACK for it came back, so after the retransmission timeout the server re-sent the same bytes (Seq=3749, Len=530) in **frame 58** at 37.523 s, **628 ms later**. Its TSval is 612 ms newer than the original's. Client1's next ACK (frame 59) carries a **D-SACK** for 3749–4279, which means the client had already received the original. The packet that was lost was the client's ACK, not the data, so this retransmission was spurious. It is still a real effect of the impairment, because the 8 % loss applies in both directions. Frame 59 also gives the largest RTT in the trace (782 ms), and Wireshark marks it as ambiguous under Karn's rule because it acknowledges both copies.
+
+The other 16 flagged frames have **the same TSval as the segment captured just before them**, so they were not resent. They are original segments that the 20 ms jitter delayed behind a later segment. Example: at 21.39 s the server sent kh-Client2 a `HAND` (Seq=1586, 136 bytes) and then a `STATE_UPDATE` (Seq=1722). The `STATE_UPDATE` arrived first (frame 24, "Previous segment not captured"), and the `HAND` arrived 15 ms later (frame 26). Because its sequence number is lower than one already seen, Wireshark labels it `[TCP Retransmission]`. Both frames have TSval 101620107/101620108, sent within 1 ms of each other.
 
 ### A.3.2 Duplicate ACKs and out-of-order segments: `tcp.analysis.duplicate_ack || tcp.analysis.out_of_order`
 
 ![Duplicate ACKs](docs/sprint_5_images/03_wireshark_dup_acks.png)
-<!-- TODO: annotate the dup-ACK run and the gap in sequence numbers that caused it -->
 
-TODO: one paragraph. Example: *When the server sent several messages back to back (`ROUND_OVER`, `HAND`, `STATE_UPDATE` at a round change), one segment was lost. The client kept receiving the later segments and answered each with the same ACK number (the first missing byte), which Wireshark labels `[TCP Dup ACK N#k]`. The sender then filled the gap with a fast retransmission or after the RTO.* Because `TCP_NODELAY` is on, each game message is its own segment, so a burst like this puts several segments in flight.
+*Figure 3. Frames 39–50, the end-of-round-1 burst: `HAND` (40) overtakes `ROUND_OVER` (42), Client2 sends Dup ACK 35#1 (47), and the ACK jumps forward once the gap is filled (49–50).*
+
+![Duplicate ACK detail](docs/sprint_5_images/03b_wireshark_dup_ack_detail.png)
+
+*Figure 3b. Detail of Dup ACK frame 27 ("Duplicate to the ACK in frame 18"), caused by frame 24 overtaking frame 26.*
+
+The dup ACKs cluster at round changes, when the server sends `ROUND_OVER`, `HAND` and `STATE_UPDATE` back to back. `TCP_NODELAY` is on, so each message is its own segment and several are in flight at once. At the end of round 1 (31.21 s) the server sent kh-Client2 `ROUND_OVER` (Seq=2779, 311 bytes) and then `HAND` (Seq=3090, 135 bytes). Jitter delivered the `HAND` first (frame 40). kh-Client2 answered with **frame 47, `[TCP Dup ACK 35#1]`**: Ack=2779, the first byte it was still missing, with SACK 3090–3225 to report the later segment it already held. When the `ROUND_OVER` arrived (frame 42), the gap closed and the next ACKs jumped forward (frames 49–50, Ack=3225 then 3750). Client1 had the same thing happen in that burst: its `STATE_UPDATE` (frame 39) arrived before the `ROUND_OVER` and `HAND` (frames 41, 44).
+
+The same pattern repeats at every round change: frames 86–93 (end of round 2), 101–113 (round 3, fold), 151–159 (round 4, including the only `Dup ACK #2` at frame 159), and 207–215 (`GAME_OVER` and final `ROUND_OVER`). There were never three dup ACKs in a row, so no fast retransmission was triggered. Each gap was filled by the delayed original segment within about 1–40 ms. The application never sees this reordering: TCP hands bytes to `protocol.receive_messages()` strictly in sequence order, so each client still processes `ROUND_OVER`, then `HAND`, then `STATE_UPDATE` in the order the server sent them.
 
 ### A.3.3 Timeouts and RTT delays
 
-![RTT / delta time](docs/sprint_5_images/04_wireshark_rtt.png)
-<!-- TODO: View → Time Display Format → Seconds Since Previous Displayed Packet, or add the tcp.analysis.ack_rtt column -->
+![RTT samples](docs/sprint_5_images/04_wireshark_rtt.png)
 
-TODO: one paragraph. Example: *Filtering `tcp.analysis.ack_rtt` and adding it as a column shows ACK RTTs between about 130 ms and 190 ms (150 ms ± 20 ms jitter), compared with under 5 ms before the impairment. Retransmissions after a loss arrive one RTO later (≥ 200 ms on Linux), so a single dropped game message delays that move by roughly RTT + RTO. The game still works correctly because TCP delivers the bytes in order, and the newline framing in `protocol.receive_messages()` reassembles messages that arrive late or split.*
+*Figure 4. Filter `tcp.analysis.ack_rtt` (90 samples). Frame 56 is the segment whose ACK was lost; frame 59 is the ACK that finally covered it, 782 ms later.*
+
+With `tcp.analysis.ack_rtt` added as a column, the 90 RTT samples range from **131 ms to 782 ms**: median 153 ms, mean 166 ms, 90th percentile 171 ms. Almost all samples fall within 150 ms ± 20 ms jitter. The two outliers are frame 59 (782 ms), which includes the 628 ms timeout before the retransmission in A.3.1, and frame 166 (683 ms). A single lost game message (or lost ACK) therefore delays that move by roughly one RTT plus one RTO, which is close to a second here. Gameplay was otherwise correct (the match ran all 5 rounds to `GAME_OVER`): no message was lost or duplicated at the application layer, because TCP retransmits and reorders below it and the newline framing in `protocol.receive_messages()` reassembles messages that arrive late or split.
 
 Optional supporting views: *Statistics → TCP Stream Graphs → Round Trip Time* and *Statistics → Expert Information*.
+
+### A.3.4 Disconnect and reconnect on the wire (`sprint_5_disconnect_reconnect.pcap`)
+
+A second capture on the same impaired link (22:05:01 to 22:05:53, 55 frames) records the drop-and-resume test from A.4, in round 4. When Ctrl+C was pressed in kh-Client1, the client sent a **RST** from 192.168.10.2:35864 (**frame 40**, 38.07 s), and no FIN. 7.7 s later it opened a new connection from port 53810 (**SYN, frame 44**, 45.80 s; SYN-ACK frame 45) and sent `CONNECT` with the same name (frame 46). The server then sent `STATE_RESUME` to both players (frames 49, 50, 52). The game continued on the new connection while kh-Client2's original connection (192.168.11.2:59074) stayed open the whole time.
 
 ## A.4 Stateful disconnect and reconnect: console logs
 
